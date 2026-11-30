@@ -979,3 +979,29 @@ body.calm.is-fate .chip[data-bet="all"],body.calm.is-fate .chip.bf[data-bf="100"
 #chMid[hidden]{display:none}
 #choice.levy.three .chB{grid-template-columns:1fr 1fr 1.1fr}
 body.is-fate .chip.bf[data-bf="50"]{border-color:#ff5af0;box-shadow:0 0 10px rgba(255,90,240,.8)}
+
+/* データの引っ越し(引き継ぎコード) */
+.mvSum{margin:0 0 12px;padding:10px 12px;border:2px solid var(--ink);border-radius:6px;background:#fff;font-weight:900;font-size:14px;overflow-wrap:anywhere}
+.mvBtns{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 12px}
+.bigBtn.sub{background:var(--paper);font-size:14px}
+.bigBtn.danger{background:var(--lamp);color:#fff}
+.bigBtn:disabled{opacity:.5}
+.mvQr{margin:4px 0 12px;text-align:center}
+.mvQr canvas{display:block;box-sizing:content-box;margin:2px auto;width:280px;max-width:100%;height:auto;image-rendering:pixelated;outline:2px solid var(--ink);background:#fff}
+.mvQr figcaption{font-size:12px;font-weight:700;margin-top:6px}
+.mvLab{display:block;font-weight:900;font-size:13px;margin:0 0 4px}
+.mvText{display:block;width:100%;box-sizing:border-box;min-height:92px;resize:vertical;padding:8px 10px;border:3px solid var(--ink);border-radius:6px;background:#fff;color:var(--ink);font:16px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere;word-break:break-all}
+.mvText:focus{outline:3px solid #2de2ff;outline-offset:1px}
+#mvErr:empty{display:none}
+#mvErr{margin:8px 0}
+#mvCheck{margin-top:10px}
+.mvTbl{width:100%;border-collapse:collapse;table-layout:fixed;margin:14px 0 8px;font-size:13px}
+.mvTbl th,.mvTbl td{border:2px solid var(--ink);padding:6px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
+.mvTbl thead th{background:var(--ink);color:var(--rail);font-weight:900}
+.mvTbl thead td{border:0;width:7.2em}
+.mvTbl tbody th{background:#d9d6ca;font-weight:900;width:7.2em}
+.mvTbl tbody td{background:#fff;font-weight:700}
+.mvTbl tbody td:last-child{background:#fff9d6}
+.mvWarn{margin:0 0 10px;font-weight:900;font-size:13px;color:#b3001b}
+.mvUndo{margin-top:18px;padding-top:12px;border-top:2px dashed var(--ink)}
+.mvUndo .note{margin:0 0 8px}

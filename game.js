@@ -324,8 +324,9 @@ function adopt(d){
   if (Number.isFinite(d.busts)) S.busts = Math.max(0, Math.floor(d.busts));
 }
 // 演出の確認用モード(?demo=puchun)。ひとりで遊び、記録は保存しない
+let frozen = false;   // 引き継ぎで上書きしたあと、再読み込みまで保存を止める
 const DEMO = /[?&]demo=puchun/.test(window.location.search) ? {legend:false, owner:false, fate:false, offer:'', toss:null} : null;
-function save(){ if (DEMO) return; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+function save(){ if (DEMO || frozen) return; try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 const streakMult = s => s >= 2 ? 1.5 : s === 1 ? 1.2 : 1;
 const xpNeed = l => 60 * l * (l + 1) / 2;                 // レベル l+1 になるのに必要な累計
 function lvOf(xp){ let l = 1; while (l < 99 && xp >= xpNeed(l)) l++; return l; }
@@ -2671,10 +2672,191 @@ function inviteUrl(code){
   if (code === 'lobby') u.searchParams.delete('room'); else u.searchParams.set('room', code);
   return u.toString();
 }
+// ---- データの引っ越し(引き継ぎコード) ----
+// サーバーは使わない。コード = 'FK1' + 方式(z:圧縮 / j:そのまま) + '.' + 本体(base64url) + '.' + 検査用の文字。
+// 読み込みは必ず確認を挟み、上書き前のデータを1つだけ残す(元に戻せる)。中身は再読み込みのあと adopt() が検査する
+const MOVE_RE = /FK1([zj])\.([A-Za-z0-9_-]{8,24000})\.([0-9a-z]{1,7})/, BAK = KEY + '.bak', MOVE_CAP = 200000, MOVED = 'fastkeiba.moved';
+let moveIn = null, moveCode = '', hashCode = '', moveTab = 'out', qrLoad = null;
+const fnv = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
+const b64e = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
+const b64d = s => { const b = atob(s.replace(/-/g, '+').replace(/_/g, '/')), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
+async function pump(u8, T){   // 圧縮・展開。出てくる量が大きすぎたら止める
+  const rd = new Blob([u8]).stream().pipeThrough(new T('deflate-raw')).getReader(), parts = [];
+  let n = 0;
+  for (;;) { const r = await rd.read(); if (r.done) break; n += r.value.length; if (n > MOVE_CAP) { try { rd.cancel(); } catch (e) {} throw new Error('big'); } parts.push(r.value); }
+  const out = new Uint8Array(n); let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+async function makeCode(){
+  const raw = new TextEncoder().encode(JSON.stringify({v:1, t:Date.now(), d:S}));
+  let m = 'j', body = raw;
+  try { if (typeof CompressionStream === 'function') { body = await pump(raw, CompressionStream); m = 'z'; } } catch (e) { m = 'j'; body = raw; }
+  const p = b64e(body);
+  return 'FK1' + m + '.' + p + '.' + fnv(m + p);
+}
+async function readCode(text){   // → {t, d}。だめなら {err}
+  const flat = String(text || '').replace(/\s+/g, ''), m = MOVE_RE.exec(flat), CUT = 'コードが途中で切れているか、書き換わっています。もう一度コピーして貼ってください。';
+  if (!m) return {err:/FK1[zj]\./.test(flat) ? CUT : '引き継ぎコードが見つかりません。「FK1」から始まるコードか、引き継ぎURLをそのまま貼ってください。'};
+  if (fnv(m[1] + m[2]) !== m[3]) return {err:CUT};
+  let o = null;
+  try {
+    let u8 = b64d(m[2]);
+    if (m[1] === 'z') {
+      if (typeof DecompressionStream !== 'function') return {err:'このブラウザは、この形式のコードを読めません。ブラウザを新しくしてから試してください。'};
+      u8 = await pump(u8, DecompressionStream);
+    }
+    if (u8.length > MOVE_CAP) throw new Error('big');
+    o = JSON.parse(new TextDecoder().decode(u8));
+  } catch (e) { return {err:'コードを読めませんでした。もう一度コピーして貼ってください。'}; }
+  if (!o || typeof o !== 'object' || !o.d || typeof o.d !== 'object' || Array.isArray(o.d)) return {err:'コードを読めませんでした。もう一度コピーして貼ってください。'};
+  if (o.v !== 1) return {err:'新しい版のコードです。このページを再読み込みしてから試してください。'};
+  return {t:Number(o.t), d:o.d};
+}
+const moveUrl = code => { const u = new URL(window.location.href); u.search = ''; u.hash = 'move=' + code; return u.toString(); };
+const sumOf = d => ({
+  nick:clean(d.nick) || 'ななし',
+  coins:Number.isFinite(d.coins) && d.coins > 0 ? Math.min(COIN_MAX, Math.floor(d.coins)) : 1000,
+  lv:lvOf(Number.isFinite(d.xp) ? clamp(Math.floor(d.xp), 0, 1e9) : 0),
+  ach:d.ach && typeof d.ach === 'object' ? ACHD.list.filter(a => d.ach[a.id]).length : 0});
+const whenTxt = t => {
+  if (!Number.isFinite(t) || t < 1.7e12 || t > Date.now() + 864e5) return '不明';
+  const x = new Date(t), p2 = n => String(n).padStart(2, '0');
+  return (x.getMonth() + 1) + '/' + x.getDate() + ' ' + p2(x.getHours()) + ':' + p2(x.getMinutes());
+};
+function readBak(){
+  try { const b = JSON.parse(localStorage.getItem(BAK) || 'null'); if (b && typeof b.raw === 'string') { const d = JSON.parse(b.raw); if (d && typeof d === 'object') return {t:Number(b.t), raw:b.raw, d}; } } catch (e) {}
+  return null;
+}
+function loadQr(){
+  if (!qrLoad) qrLoad = new Promise((res, rej) => {
+    const s = document.createElement('script'); s.src = 'vendor/qr.min.js?v=1';
+    s.onload = () => window.qrcode ? res(window.qrcode) : rej(new Error('qr')); s.onerror = () => { qrLoad = null; rej(new Error('qr')); };
+    document.head.appendChild(s);
+  });
+  return qrLoad;
+}
+function drawQr(make, text){   // 細かすぎて読み取れない大きさになるなら出さない
+  const qr = make(0, 'L'); qr.addData(text, 'Byte'); qr.make();
+  const n = qr.getModuleCount(), q = 4, cells = n + q * 2;
+  // 1マスを画面の3〜4pxぴったりにする。入らない幅なら端数つきで広げ、それでも2.2px未満なら出さない
+  const room = Math.min(540, $('p-out').clientWidth || window.innerWidth - 28), k = Math.floor(room / cells);
+  if (room / cells < 2.2) return false;
+  const w = k >= 3 ? cells * Math.min(k, 4) : room;
+  const sc = Math.max(3, Math.ceil(880 / cells)), cv = $('mvQrCv'), ctx = cv.getContext('2d');
+  cv.width = cv.height = cells * sc; cv.style.width = w + 'px';
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height); ctx.fillStyle = '#000';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) ctx.fillRect((c + q) * sc, (r + q) * sc, sc, sc);
+  return true;
+}
+function copyText(text, btn, label, box){
+  const done = ok => {
+    setText(btn, ok ? 'コピーしました' : '下の文字をコピーしてください');
+    if (!ok && box) { box.value = text; box.focus(); box.select(); }
+    setTimeout(() => setText(btn, label), 1800);
+  };
+  try { navigator.clipboard.writeText(text).then(() => done(true), () => done(false)); } catch (e) { done(false); }
+}
+async function paintMoveOut(){
+  const me0 = sumOf(S);
+  setText($('mvSum'), me0.nick + ' / 所持 ' + fmt(me0.coins) + ' コイン / Lv.' + me0.lv + ' / 実績 ' + me0.ach + '個');
+  $('mvCopyUrl').disabled = $('mvCopyCode').disabled = true;
+  $('mvQr').hidden = true; $('mvQrNote').hidden = true; $('mvCode').value = '';
+  const code = await makeCode();
+  moveCode = code;
+  $('mvCode').value = code;
+  $('mvCopyUrl').disabled = $('mvCopyCode').disabled = false;
+  const note = t => { setText($('mvQrNote'), t); $('mvQrNote').hidden = false; };
+  try {
+    const make = await loadQr();
+    if (moveCode !== code) return;
+    if (drawQr(make, moveUrl(code))) $('mvQr').hidden = false; else note('記録が多く、この画面の幅ではQRコードが細かくなりすぎるため、出していません。URLかコードを使ってください。');
+  } catch (e) { if (moveCode === code) note('QRコードを作れませんでした。URLかコードを使ってください。'); }
+}
+function paintMoveIn(){
+  const b = readBak(), box = $('mvUndo');
+  box.hidden = !b;
+  if (b) { const s = sumOf(b.d); setText($('mvUndoTxt'), '読み込む前のデータが1つ残っています(' + whenTxt(b.t) + ' に入れ替え / ' + s.nick + ' / 所持 ' + fmt(s.coins) + ' コイン / Lv.' + s.lv + ')。'); }
+}
+function clearMoveIn(){ moveIn = null; $('mvCmp').hidden = true; setText($('mvErr'), ''); }
+async function checkMove(){
+  clearMoveIn();
+  const txt = $('mvIn').value;
+  if (!txt.trim()) { setText($('mvErr'), 'コードかURLを貼ってください。'); return; }
+  const r = await readCode(txt);
+  if ($('mvIn').value !== txt) return;
+  if (r.err) { setText($('mvErr'), r.err); return; }
+  moveIn = r;
+  const a = sumOf(S), b = sumOf(r.d);
+  const row = (h, x, y) => { const tr = document.createElement('tr'); for (const [tag, v] of [['th', h], ['td', x], ['td', y]]) { const c = document.createElement(tag); if (tag === 'th') c.scope = 'row'; c.textContent = v; tr.appendChild(c); } return tr; };
+  $('mvRows').replaceChildren(
+    row('名前', a.nick, b.nick), row('所持コイン', fmt(a.coins), fmt(b.coins)), row('レベル', 'Lv.' + a.lv, 'Lv.' + b.lv),
+    row('実績', a.ach + '個', b.ach + '個'), row('持ち出し日時', '—', whenTxt(r.t)));
+  $('mvCmp').hidden = false;
+  $('mvApply').scrollIntoView({block:'nearest'});
+}
+function swapStore(raw, flag){   // いまのデータを控えに回して、raw を入れる。失敗したら何も変えない
+  let cur = null;
+  try {
+    cur = localStorage.getItem(KEY);
+    if (cur) localStorage.setItem(BAK, JSON.stringify({t:Date.now(), raw:cur}));
+    frozen = true;
+    localStorage.setItem(KEY, raw);
+    try { sessionStorage.setItem(MOVED, flag); } catch (e) {}
+  } catch (e) {
+    frozen = false;
+    try { if (cur) localStorage.setItem(KEY, cur); } catch (e2) {}
+    setText($('mvErr'), '保存できませんでした。ブラウザの空き容量と、プライベートモードでないかを確かめてください。');
+    return;
+  }
+  window.location.reload();
+}
+function applyMove(){
+  if (!moveIn) return;
+  if (DEMO) { setText($('mvErr'), '確認用モードでは読み込めません。ふつうのURLで開いてください。'); return; }
+  const o = {};
+  for (const k of Object.keys(S)) if (Object.prototype.hasOwnProperty.call(moveIn.d, k)) o[k] = moveIn.d[k];
+  swapStore(JSON.stringify(o), '1');
+}
+function undoMove(){
+  const b = readBak();
+  if (!b || DEMO) return;
+  swapStore(b.raw, '2');
+}
+function setMoveTab(tab){
+  moveTab = tab;
+  for (const k of ['out', 'in']) { $('t-' + k).setAttribute('aria-selected', String(k === tab)); $('t-' + k).tabIndex = k === tab ? 0 : -1; $('p-' + k).hidden = k !== tab; }
+  if (tab === 'out') paintMoveOut(); else paintMoveIn();
+}
+function openMove(tab, code, after){
+  clearMoveIn();
+  $('mvIn').value = code || '';
+  setText($('mvInLead'), code ? '引き継ぎURLから開きました。中身を確かめてから読み込んでください。' : '別のブラウザや端末で出した「引き継ぎコード」か「引き継ぎURL」を貼ってください。');
+  setMoveTab(tab);
+  openModal('move', after);
+  if (code) checkMove();
+}
+function wireMove(){
+  $('btnMove').addEventListener('click', () => openMove('out'));
+  for (const k of ['out', 'in']) $('t-' + k).addEventListener('click', () => setMoveTab(k));
+  $('move').querySelector('.tabs').addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); const k = moveTab === 'out' ? 'in' : 'out'; setMoveTab(k); $('t-' + k).focus(); }
+  });
+  $('mvCopyUrl').addEventListener('click', () => { if (moveCode) copyText(moveUrl(moveCode), $('mvCopyUrl'), '引き継ぎURLをコピー', $('mvCode')); });
+  $('mvCopyCode').addEventListener('click', () => { if (moveCode) copyText(moveCode, $('mvCopyCode'), 'コードだけコピー', $('mvCode')); });
+  $('mvCode').addEventListener('focus', e => e.target.select());
+  $('mvIn').addEventListener('input', clearMoveIn);
+  $('mvCheck').addEventListener('click', checkMove);
+  $('mvApply').addEventListener('click', applyMove);
+  $('mvCancel').addEventListener('click', closeModal);
+  $('mvUndoBtn').addEventListener('click', undoMove);
+}
 function start(){
   let stored = null;
   try { stored = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {}
   adopt(stored);
+  // 引き継ぎURL(#move=コード)。コードはアドレス欄と履歴に残さない
+  try { const hm = /^#move=(.+)$/.exec(window.location.hash); if (hm) { if (!DEMO) hashCode = hm[1]; window.history.replaceState(null, '', window.location.pathname + window.location.search); } } catch (e) {}
   if (!S.nick) { S.nick = 'ドパガキ' + (100 + Math.floor(Math.random() * 900)); S.hue = Math.floor(Math.random() * 360); }
   shownCoins = S.coins;
   save();
@@ -2708,6 +2890,7 @@ function start(){
   $('roomClose').addEventListener('click', () => { roomOpen = false; paintTools(); $('btnRoom').focus(); });
   $('btnMenu').addEventListener('click', e => { e.stopPropagation(); const m = $('menu'); m.hidden = !m.hidden; $('btnMenu').setAttribute('aria-expanded', String(!m.hidden)); if (!m.hidden) { const f = m.querySelector('button'); if (f) f.focus(); } });
   $('btnAbout').addEventListener('click', () => { closeMenu(); if (window.FKAbout) window.FKAbout.open(); });
+  wireMove();
   $('btnRec').addEventListener('click', () => { setRecTab(missionReady() ? 'mis' : recTab); openModal('rec'); });
   for (const k of ['mis', 'ach', 'rec']) $('t-' + k).addEventListener('click', () => setRecTab(k));
   $('rec').querySelector('.tabs').addEventListener('keydown', e => {
@@ -2727,7 +2910,7 @@ function start(){
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') { if (modalOpen) closeModal(); else closeMenu(); return; }
     if (e.key === 'Tab' && modalOpen) {   // ダイアログの外にフォーカスを出さない
-      const f = Array.from(modalOpen.querySelectorAll('button, a[href], input')).filter(x => !x.disabled && x.offsetParent !== null);
+      const f = Array.from(modalOpen.querySelectorAll('button, a[href], input, textarea')).filter(x => !x.disabled && x.offsetParent !== null);
       if (!f.length) return;
       if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
       else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
@@ -2783,7 +2966,11 @@ function start(){
   resolvePending();
   checkAch({type:'boot'});
   // 初めての人にはジョークサイトの告知を出し、閉じたらログインボーナス
-  const afterAbout = v => { if (v === 'calm') { S.calm = true; save(); paintTools(); } if (pendMsg) toast(pendMsg, 'win'); setTimeout(loginBonus, v === 'seen' ? 500 : 150); };
+  const afterAbout = v => { if (v === 'calm') { S.calm = true; save(); paintTools(); } if (pendMsg) toast(pendMsg, 'win');
+    let mv = ''; try { mv = sessionStorage.getItem(MOVED) || ''; sessionStorage.removeItem(MOVED); } catch (e) {}
+    if (mv) toast(mv === '2' ? 'ひとつ前のデータに戻しました' : 'データを引き継ぎました', 'win');
+    if (hashCode) { const c = hashCode; hashCode = ''; openMove('in', c, () => setTimeout(loginBonus, 150)); return; }
+    setTimeout(loginBonus, v === 'seen' ? 500 : 150); };
   if (window.FKAbout) window.FKAbout.ready.then(afterAbout); else afterAbout('seen');
   tick();
   setInterval(tick, 100);
